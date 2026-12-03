@@ -292,7 +292,9 @@ CONTINUATION = "  | "
 
 def quote_structure(text: str) -> str:
     text = _ROLE_TAG.sub(r'[quoted-\1', text)
-    return text.replace("\n", "\n" + CONTINUATION)
+    # splitlines() knows every line break a reader may honour (\r, \v, \f, \x1c-\x1e, \x85,
+    #  ,  ), not just \n; each becomes a \n followed by the prefix.
+    return ("\n" + CONTINUATION).join(text.splitlines())
 
 
 def format_tag(entry: Entry) -> str:
