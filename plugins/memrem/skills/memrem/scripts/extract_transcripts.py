@@ -31,8 +31,9 @@ import json
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, NamedTuple
 
 # --- Secret / structured-credential redaction (applied to every emitted string) ---
 # Three passes, in order: specific shapes, then secret-named key/value pairs, then generic
@@ -204,19 +205,91 @@ def extract_blocks(content: object) -> tuple[str, str]:
     return "\n".join(p for p in user_parts if p), "\n".join(p for p in tool_parts if p)
 
 
-def emit(role_tag: str, text: str, max_chars: int) -> None:
+class Entry(NamedTuple):
+    """One message ready to print: `text` is already cleaned and scrubbed."""
+    file: str
+    epoch: float | None
+    role: str  # USER | ASSISTANT | TOOL
+    text: str
+
+
+def parse_ts(value: object) -> float | None:
+    """ISO-8601 timestamp -> epoch seconds; None when missing or malformed.
+    A trailing "Z" is rewritten because datetime.fromisoformat rejects it before 3.11."""
+    if not isinstance(value, str):
+        return None
+    if value.endswith("Z"):
+        value = value[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def format_tag(entry: Entry) -> str:
+    if entry.epoch is None:
+        return f"[{entry.role}]"
+    when = datetime.fromtimestamp(entry.epoch, timezone.utc).strftime("%Y-%m-%d %H:%MZ")
+    return f"[{entry.role} {when}]"
+
+
+def clean(text: str, max_chars: int) -> str:
+    """Strip, bound, scrub, truncate. Slicing generously before scrubbing bounds the regex
+    work on huge dumps; scrubbing before the final cut guarantees the output is scrubbed."""
     text = text.strip()
     if not text:
-        return
-    # slice generously, scrub the kept slice, then hard-cut — bounds memory AND
-    # guarantees the emitted text is fully scrubbed.
+        return ""
     cap = max(max_chars * _RAW_SLACK, 8000)
     if len(text) > cap:
         text = text[:cap]
     text = scrub(text)
     if len(text) > max_chars:
         text = text[:max_chars] + " …[trunc]"
-    print(f"\n[{role_tag}] {text}")
+    return text
+
+
+def collect(path: Path, cutoff: float, max_chars: int, include_tools: bool) -> list[Entry]:
+    """Messages in one transcript newer than `cutoff`. A record without a parsable
+    timestamp is kept (the file itself is already inside the window)."""
+    entries: list[Entry] = []
+
+    def add(epoch: float | None, role: str, raw: str) -> None:
+        text = clean(raw, max_chars)
+        if text:
+            entries.append(Entry(path.name, epoch, role, text))
+
+    try:
+        fh = path.open(encoding="utf-8", errors="replace")
+    except OSError as e:
+        print(f"  (could not open {path.name}: {e})", file=sys.stderr)
+        return entries
+    with fh:
+        for line in fh:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue  # valid JSON but not a transcript record — skip, don't crash
+            msg = record.get("message")
+            if not isinstance(msg, dict):
+                msg = {}
+            role = msg.get("role") or record.get("type")
+            if role not in ("user", "assistant"):
+                continue
+            epoch = parse_ts(record.get("timestamp"))
+            if epoch is not None and epoch < cutoff:
+                continue
+            text, tool_text = extract_blocks(msg.get("content"))
+            if role == "assistant":
+                add(epoch, "ASSISTANT", text)
+            else:  # user turn: may carry a real prompt and/or tool results
+                add(epoch, "USER", text)
+                add(epoch, "TOOL", tool_text)
+    return entries
 
 
 def iter_recent(base: Path, cutoff: float) -> Iterable[Path]:
@@ -256,34 +329,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     for path in files:
-        print(f"\n########## {path.name} ##########")
-        try:
-            fh = path.open(encoding="utf-8", errors="replace")
-        except OSError as e:
-            print(f"  (could not open {path.name}: {e})", file=sys.stderr)
+        entries = collect(path, cutoff, args.max_chars, include_tools=True)
+        if not entries:
             continue
-        with fh:
-            for line in fh:
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict):
-                    continue  # valid JSON but not a transcript record — skip, don't crash
-                msg = record.get("message")
-                if not isinstance(msg, dict):
-                    msg = {}
-                role = msg.get("role") or record.get("type")
-                if role not in ("user", "assistant"):
-                    continue
-                content = msg.get("content")
-                if role == "assistant":
-                    user_text, _ = extract_blocks(content)
-                    emit("ASSISTANT", user_text, args.max_chars)
-                else:  # user turn: may carry a real prompt and/or tool results
-                    user_text, tool_text = extract_blocks(content)
-                    emit("USER", user_text, args.max_chars)
-                    emit("TOOL", tool_text, args.max_chars)
+        print(f"\n########## {path.name} ##########")
+        for entry in entries:
+            print(f"\n{format_tag(entry)} {entry.text}")
     return 0
 
 
