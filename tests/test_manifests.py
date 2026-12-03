@@ -80,6 +80,12 @@ class TestSkillFrontmatter(unittest.TestCase):
             "bundled extractor script is missing",
         )
 
+    def test_skill_stores_run_started_as_next_cutoff(self):
+        # The next cutoff must be the extractor's start time (not the time of writing),
+        # and the SKILL must know tool results are opt-in.
+        self.assertIn("run_started", self.text)
+        self.assertIn("--include-tools", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()
