@@ -357,5 +357,69 @@ class TestWindow(unittest.TestCase):
         self.assertNotIn("##########", out)
 
 
+def _tool(text, ts=None):
+    rec = {"type": "user",
+           "message": {"role": "user", "content": [{"type": "tool_result", "content": text}]}}
+    if ts is not None:
+        rec["timestamp"] = ts
+    return rec
+
+
+class TestNoise(unittest.TestCase):
+    """memrem's own past runs and harness bookkeeping never reach the output."""
+
+    def _out(self, records, *extra):
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "s.jsonl", records)
+            return _main(d, "--days", "7", *extra)
+
+    def test_meta_records_skipped(self):
+        _, out = self._out([_user("Base directory for this skill: x", isMeta=True),
+                            _user("real prompt")])
+        self.assertNotIn("Base directory for this skill", out)
+        self.assertIn("real prompt", out)
+
+    def test_compact_summary_and_sidechain_skipped(self):
+        _, out = self._out([_user("summary of earlier turns", isCompactSummary=True),
+                            _user("subagent chatter", isSidechain=True),
+                            _user("normal message")])
+        self.assertNotIn("summary of earlier turns", out)
+        self.assertNotIn("subagent chatter", out)
+        self.assertIn("normal message", out)
+
+    def test_system_reminder_blocks_stripped(self):
+        _, out = self._out([_user("keep <system-reminder>drop me</system-reminder> this")])
+        self.assertIn("keep", out)
+        self.assertIn("this", out)
+        self.assertNotIn("drop me", out)
+
+    def test_tool_result_with_sentinel_dropped(self):
+        _, out = self._out([_tool(ext.SENTINEL + " old dump with old facts"),
+                            _tool("fresh tool output")])
+        self.assertNotIn("old dump with old facts", out)
+        self.assertIn("fresh tool output", out)
+
+    def test_user_text_quoting_sentinel_kept(self):
+        _, out = self._out([_user("why does " + ext.SENTINEL + " show up?")])
+        self.assertIn("show up?", out)
+
+    def test_header_first_line_even_when_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = _main(d, "--days", "7")
+        self.assertEqual(rc, 0)
+        self.assertRegex(out.splitlines()[0],
+                         r"^memrem-extract:v1 window_start=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ run_started=\d+$")
+
+    def test_run_started_is_taken_before_reading(self):
+        import re as _re
+        before = int(time.time())
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "s.jsonl", [_user("x")])
+            _, out = _main(d, "--days", "7")
+        after = int(time.time())
+        started = int(_re.search(r"run_started=(\d+)", out).group(1))
+        self.assertTrue(before <= started <= after, (before, started, after))
+
+
 if __name__ == "__main__":
     unittest.main()

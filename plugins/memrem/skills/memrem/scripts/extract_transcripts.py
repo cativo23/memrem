@@ -205,6 +205,17 @@ def extract_blocks(content: object) -> tuple[str, str]:
     return "\n".join(p for p in user_parts if p), "\n".join(p for p in tool_parts if p)
 
 
+# First word of every run's output. A later run that finds it inside a tool result is
+# looking at an earlier memrem dump (old facts, already consolidated) and drops it.
+SENTINEL = "memrem-extract:v1"
+
+# Harness-injected context (CLAUDE.md, hook output), not something the user said.
+_SYSTEM_REMINDER = re.compile(r'<system-reminder>[\s\S]*?</system-reminder>')
+# Records that repeat or replace real conversation: skill bodies and command output
+# (isMeta), compaction summaries, subagent side-chains.
+_NOISE_FLAGS = ("isMeta", "isCompactSummary", "isSidechain")
+
+
 class Entry(NamedTuple):
     """One message ready to print: `text` is already cleaned and scrubbed."""
     file: str
@@ -239,7 +250,7 @@ def format_tag(entry: Entry) -> str:
 def clean(text: str, max_chars: int) -> str:
     """Strip, bound, scrub, truncate. Slicing generously before scrubbing bounds the regex
     work on huge dumps; scrubbing before the final cut guarantees the output is scrubbed."""
-    text = text.strip()
+    text = _SYSTEM_REMINDER.sub("", text).strip()
     if not text:
         return ""
     cap = max(max_chars * _RAW_SLACK, 8000)
@@ -274,6 +285,8 @@ def collect(path: Path, cutoff: float, max_chars: int, include_tools: bool) -> l
                 continue
             if not isinstance(record, dict):
                 continue  # valid JSON but not a transcript record — skip, don't crash
+            if any(record.get(flag) for flag in _NOISE_FLAGS):
+                continue
             msg = record.get("message")
             if not isinstance(msg, dict):
                 msg = {}
@@ -288,7 +301,8 @@ def collect(path: Path, cutoff: float, max_chars: int, include_tools: bool) -> l
                 add(epoch, "ASSISTANT", text)
             else:  # user turn: may carry a real prompt and/or tool results
                 add(epoch, "USER", text)
-                add(epoch, "TOOL", tool_text)
+                if SENTINEL not in tool_text:
+                    add(epoch, "TOOL", tool_text)
     return entries
 
 
@@ -305,6 +319,9 @@ def iter_recent(base: Path, cutoff: float) -> Iterable[Path]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Taken before any transcript is read: the next run's cutoff. Anything written while
+    # this run works is newer than it, so the next run still sees it.
+    run_started = int(time.time())
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("transcripts_dir")
     ap.add_argument("--days", type=int, default=7, help="recency window in days (>= 0)")
@@ -322,6 +339,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     cutoff = args.since_epoch if args.since_epoch is not None else (time.time() - args.days * 86400)
+    window_start = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"{SENTINEL} window_start={window_start} run_started={run_started}")
 
     files = iter_recent(base, cutoff)
     if not files:
