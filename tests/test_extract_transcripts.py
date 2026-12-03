@@ -61,6 +61,29 @@ class TestScrub(unittest.TestCase):
         ("hex_blob", "deadbeef" * 4 + "0123", "deadbeef" * 4),
         ("email", "carlos@" + "example.com", "carlos@"),
         ("pem", "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIabc\n" + "-----END RSA PRIVATE KEY-----", "MIIabc"),
+        ("pgp", "-----BEGIN PGP PRIVATE KEY BLOCK-----\n" + "lQOYBFxyzSECRET\n"
+         + "-----END PGP PRIVATE KEY BLOCK-----", "lQOYBFxyzSECRET"),
+        # camelCase keys (JS/TS configs, API payloads)
+        ("camel_client_secret", "clientSecret: " + "hunter2xyzQ", "hunter2xyzQ"),
+        ("camel_db_password", "dbPassword=" + "hunter2xyzQ", "hunter2xyzQ"),
+        ("camel_auth_token", 'authToken = "' + "hunter2xyzQ" + '"', "hunter2xyzQ"),
+        ("camel_access_token_json", '{"accessToken": "' + "hunter2xyzQ" + '"}', "hunter2xyzQ"),
+        # joined upper-case env names
+        ("export_joined_env", "export PGPASSWORD=" + "hunter2xyzQ", "hunter2xyzQ"),
+        ("inline_joined_env", "cd db && PGPASSWORD=" + "hunter2xyzQ" + " psql -h x", "hunter2xyzQ"),
+        ("env_quoted_with_spaces", 'SMTP_PASS="correct ' + "hunter2xyzQ" + ' staple"', "hunter2xyzQ"),
+        # Authorization / bearer variants
+        ("bearer_lowercase", "bearer " + "hunter2xyzQ", "hunter2xyzQ"),
+        ("json_authorization_bearer", '{"authorization": "bearer ' + "hunter2xyzQ" + '"}', "hunter2xyzQ"),
+        ("json_authorization_token", '{"Authorization": "Token ' + "hunter2xyzQ" + '"}', "hunter2xyzQ"),
+        ("single_quoted_authorization", "{'Authorization': 'Basic " + "hunter2xyzQ" + "'}", "hunter2xyzQ"),
+        ("authorization_next_line", "Authorization:\n  Token " + "hunter2xyzQ", "hunter2xyzQ"),
+        # quoting edge cases
+        ("escaped_json", '{\\"password\\": \\"' + "hunter2xyzQ" + '\\"}', "hunter2xyzQ"),
+        ("escaped_quote_in_value", '{"password": "ab\\"' + "hunter2xyzQ" + '"}', "hunter2xyzQ"),
+        ("yaml_block_scalar", "password: |\n  " + "hunter2xyzQ", "hunter2xyzQ"),
+        ("php_array", "'password' => '" + "hunter2xyzQ" + "'", "hunter2xyzQ"),
+        ("secret_after_plain_key", "note: my password: " + "hunter2xyzQ", "hunter2xyzQ"),
     ]
 
     # (name, text): must come out byte-identical — over-redaction destroys the facts memrem keeps.
@@ -76,7 +99,34 @@ class TestScrub(unittest.TestCase):
         ("tokens_field", "context window tokens: 200000"),
         ("lowercase_assignment", "version = 1.2.3"),
         ("bearer_prose", "the bearer of bad news"),
+        ("camel_non_secret", "maxTokens: 4096"),
+        ("oauth_word", "OAuth: enabled via Keycloak"),
     ]
+
+    def test_secret_field_keeps_sibling_fields(self):
+        # Redaction stops at the value: the rest of a one-line payload / log line survives.
+        cases = [
+            ('{"auth":null,"user":"cativo","plan":"team premium","seats":12}',
+             '"user":"cativo","plan":"team premium","seats":12}'),
+            ("auth=ok status=200 path=/api/x latency=30ms", " status=200 path=/api/x latency=30ms"),
+            ("https://x.test/cb?token=" + "abc123def456" + "&state=xyz", "&state=xyz"),
+        ]
+        for text, survivor in cases:
+            with self.subTest(text=text):
+                out = ext.scrub(text)
+                self.assertIn("REDACTED", out)
+                self.assertIn(survivor, out)
+
+    def test_long_adversarial_line_is_fast(self):
+        # No rule may backtrack super-linearly on long key-like / email-like runs.
+        # 100k chars: a linear rule takes milliseconds, a quadratic one takes many seconds.
+        n = 100_000
+        for payload in ("token-" * (n // 6), "a_" * (n // 2) + "=", "x-" * (n // 2) + ":",
+                        "a." * (n // 2), "A_" * (n // 2) + "="):
+            with self.subTest(payload=payload[:12]):
+                start = time.perf_counter()
+                ext.scrub(payload)
+                self.assertLess(time.perf_counter() - start, 1.0)
 
     def test_secrets_redacted(self):
         for name, payload, secret_part in self.REDACTED:

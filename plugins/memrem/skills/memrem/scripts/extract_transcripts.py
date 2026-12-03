@@ -35,13 +35,23 @@ from pathlib import Path
 from typing import Iterable
 
 # --- Secret / structured-credential redaction (applied to every emitted string) ---
-# Order matters: multiline/specific patterns first, generic last.
-SCRUB: list[tuple[re.Pattern[str], str]] = [
-    # PEM private key blocks (multiline; the whole JSONL line is in memory so [\s\S] is safe)
-    (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----'),
-     '[REDACTED-PEM]'),
-    # Unterminated PEM (END marker lost to length truncation): redact to the end of the text.
-    (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*'), '[REDACTED-PEM]'),
+# Three passes, in order: specific shapes, then secret-named key/value pairs, then generic
+# catch-alls. Policy: lean toward over-redacting secrets, but leave ordinary facts intact.
+
+_PRIVATE_KEY_BEGIN = r'-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----'   # PEM and PGP
+_PRIVATE_KEY_END = r'-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----'
+
+# A quoted value: escaped JSON inside tool output (\"...\"), then "..." and '...' with
+# backslash escapes, so an escaped quote inside the value does not end it early.
+_QUOTED = (r'\\"(?:(?!\\")[^\n])*\\"'
+           r'|"(?:[^"\\\n]|\\.)*"'
+           r"|'(?:[^'\\\n]|\\.)*'")
+
+_SCRUB_SHAPES: list[tuple[re.Pattern[str], str]] = [
+    # Private key blocks (multiline; the whole JSONL line is in memory so [\s\S] is safe)
+    (re.compile(_PRIVATE_KEY_BEGIN + r'[\s\S]*?' + _PRIVATE_KEY_END), '[REDACTED-PEM]'),
+    # Unterminated block (END marker lost to length truncation): redact to the end of the text.
+    (re.compile(_PRIVATE_KEY_BEGIN + r'[\s\S]*'), '[REDACTED-PEM]'),
     # Provider tokens. Stripe first so it keeps its own label.
     (re.compile(r'\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}'), '[REDACTED-STRIPE]'),
     # OpenAI / Anthropic: sk-, sk_, sk-proj-…, sk-ant-api03-…  The leading \b keeps
@@ -56,32 +66,82 @@ SCRUB: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r'(?i)\baws_secret_access_key\b\s*[=:]?\s*\S+'), 'aws_secret_access_key=[REDACTED]'),
     (re.compile(r'\bAIza[0-9A-Za-z_-]{20,}'), '[REDACTED-GOOGLE]'),
     (re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+'), '[REDACTED-JWT]'),
-    # Auth headers / bearer
-    # Whole header value: schemes like "Token <x>" or "Basic <x>" put the secret after a space.
-    (re.compile(r'(?i)\bAuthorization\s*:[^\n]*'), 'Authorization: [REDACTED]'),
-    # Case-sensitive + min length so prose ("the bearer of bad news") survives.
+    # Bare Authorization header. The whole value goes ("Token <x>", "Basic <x>"), and \s*
+    # also takes a value written on the next line. Quoted keys are handled by the key pass.
+    (re.compile(r'(?i)\bAuthorization\s*:\s*[^\n]*'), 'Authorization: [REDACTED]'),
+    # "Bearer <x>": capitalized form needs only length; any-case form also needs a digit,
+    # so prose ("the bearer of bad news") survives.
     (re.compile(r'\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*'), 'Bearer [REDACTED]'),
+    (re.compile(r'(?i)\bbearer\s+(?=[A-Za-z._~+/-]*\d)[A-Za-z0-9._~+/-]{8,}=*'), 'Bearer [REDACTED]'),
     # Connection strings + basic-auth-in-URL (user:pass@host)
     (re.compile(r'(?i)\b(?:postgres|postgresql|mysql|mongodb|redis|amqp)://\S+'), '[REDACTED-CONN]'),
     (re.compile(r'://[^/\s:@]+:[^/\s@]+@'), '://[REDACTED-AUTH]@'),
-    # Secret-named key = / : value. The keyword must be a whole segment of the key name
-    # (x-auth-token, DB_PASSWORD, api_key), so "author:", "credits:", "tokens:" survive.
-    # The key may be quoted (JSON/YAML); a quoted value is redacted whole, an unquoted one
-    # to end of line (multi-word passwords).
-    (re.compile(r'(?i)\b((?:[a-z0-9]+[_-])*'
-                r'(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|credentials?|auth|private[_-]?key)'
-                r'(?:[_-][a-z0-9]+)*)\b'
-                r'(["\']?\s*[=:]\s*)'
-                r'("[^"\n]*"|\'[^\'\n]*\'|[^\n]+)'),
-     r'\1\2[REDACTED]'),
-    # Generic .env / shell UPPER_SNAKE assignment (value-redact) — catches DB_PASS=, APP_KEY=.
+]
+
+_SCRUB_GENERIC: list[tuple[re.Pattern[str], str]] = [
+    # .env / shell UPPER_SNAKE assignment at line start (value-redact): DB_PASS=, APP_KEY=.
     # Case-sensitive on purpose: lowercase code like "version = 1.2.3" is not a secret.
-    (re.compile(r'(?m)^\s*([A-Z][A-Z0-9_]{2,})\s*=\s*\S+'), r'\1=[REDACTED]'),
+    (re.compile(r'(?m)^([ \t]*(?:export[ \t]+)?[A-Z][A-Z0-9_]{2,}[ \t]*=[ \t]*)(?:' + _QUOTED + r'|\S+)'),
+     r'\1[REDACTED]'),
     # High-entropy hex blobs (>=32 hex chars) — likely keys/hashes
     (re.compile(r'\b[0-9a-fA-F]{32,}\b'), '[REDACTED-HEX]'),
     # Emails: require an alphabetic TLD so version specs like foo@1.2.3 are NOT matched.
-    (re.compile(r'\b[\w.+-]+@[\w-]+\.[a-zA-Z]{2,}\b'), '[REDACTED-EMAIL]'),
+    # The lookbehind starts a match only at the beginning of a [\w.+-] run; the old \b start
+    # rescanned the run from every word boundary (quadratic on "a.a.a…" or "token-token-…").
+    (re.compile(r'(?<![\w.+-])[\w.+-]+@[\w-]+\.[a-zA-Z]{2,}\b'), '[REDACTED-EMAIL]'),
 ]
+
+# --- Secret-named key/value pairs ---
+# A key is one run of [A-Za-z0-9_-]; the lookbehind lets a match start only at the beginning
+# of a run, which keeps matching linear (the old \b(?:[a-z0-9]+[_-])*… form backtracked
+# cubically on long "token-token-…" runs). Whether the key is secret is decided in Python.
+_ASSIGN = re.compile(r'(?<![\w-])([A-Za-z0-9_-]+)(\\?["\']?[ \t]*(?:=>|=|:)[ \t]*)')
+# After "=" (shell, logs, query strings) an unquoted value ends at whitespace, so the next
+# field survives. After ":" (YAML, headers, prose) it runs to the next field delimiter, so
+# multi-word passwords go; a YAML block scalar (| or >) takes its indented lines.
+_VALUE_AFTER_EQUALS = re.compile(_QUOTED + r'|[^\s,;&}\]]+')
+_VALUE_AFTER_COLON = re.compile(_QUOTED
+                                + r'|[|>][-+]?[ \t]*\n(?:[ \t]+[^\n]*(?:\n|$))+'
+                                + r'|[^\s,;&}\]][^\n,;&}\]]*')
+
+_SECRET_WORDS = frozenset({"password", "passwd", "pwd", "secret", "token", "auth",
+                           "authorization", "credential", "credentials", "apikey"})
+_SECRET_PAIRS = frozenset({("api", "key"), ("private", "key")})
+# Joined upper-case env names (PGPASSWORD, MYSQL_ROOTPASSWORD): match on the suffix only,
+# so MAX_TOKENS stays a fact.
+_UPPER_SECRET_SUFFIX = re.compile(r'[A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|APIKEY)')
+_CAMEL_BOUNDARY = re.compile(r'([a-z0-9])([A-Z])')
+
+
+def _is_secret_key(name: str) -> bool:
+    """True when a key name has a secret word as a whole part: db_password, x-auth-token,
+    clientSecret, apiKey, PGPASSWORD. Not: author, credits, maxTokens, OAuth."""
+    if _UPPER_SECRET_SUFFIX.fullmatch(name):
+        return True
+    parts = _CAMEL_BOUNDARY.sub(r'\1_\2', name).lower().replace("-", "_").split("_")
+    if any(p in _SECRET_WORDS for p in parts):
+        return True
+    return any(pair in _SECRET_PAIRS for pair in zip(parts, parts[1:]))
+
+
+def _redact_secret_assignments(s: str) -> str:
+    out: list[str] = []
+    pos = 0
+    for m in _ASSIGN.finditer(s):
+        if m.start() < pos or not _is_secret_key(m.group(1)):
+            continue
+        if s.startswith("[REDACTED", m.end()):
+            continue  # an earlier rule already handled this value
+        value_rx = _VALUE_AFTER_EQUALS if "=" in m.group(2) else _VALUE_AFTER_COLON
+        v = value_rx.match(s, m.end())
+        if not v:
+            continue
+        out.append(s[pos:m.end()])
+        out.append("[REDACTED]")
+        pos = v.end()
+    out.append(s[pos:])
+    return "".join(out)
+
 
 # Bound the text we scrub per message so a 20MB single-line tool dump doesn't get
 # fully regex-scanned; we only ever emit max_chars, so scanning a modest multiple is enough.
@@ -89,7 +149,10 @@ _RAW_SLACK = 4
 
 
 def scrub(s: str) -> str:
-    for rx, rep in SCRUB:
+    for rx, rep in _SCRUB_SHAPES:
+        s = rx.sub(rep, s)
+    s = _redact_secret_assignments(s)
+    for rx, rep in _SCRUB_GENERIC:
         s = rx.sub(rep, s)
     return s
 
