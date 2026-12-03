@@ -221,7 +221,8 @@ def extract_blocks(content: object) -> tuple[str, str]:
 SENTINEL = "memrem-extract:v1"
 
 # Harness-injected context (CLAUDE.md, hook output), not something the user said.
-_SYSTEM_REMINDER = re.compile(r'<system-reminder>[\s\S]*?</system-reminder>')
+_REMINDER_OPEN = "<system-reminder>"
+_REMINDER_CLOSE = "</system-reminder>"
 # Records that repeat or replace real conversation: skill bodies and command output
 # (isMeta), compaction summaries, subagent side-chains.
 _NOISE_FLAGS = ("isMeta", "isCompactSummary", "isSidechain")
@@ -263,6 +264,24 @@ def parse_ts(value: object) -> float | None:
     return epoch if 0 <= epoch <= _MAX_EPOCH else None
 
 
+def strip_system_reminders(text: str) -> str:
+    """Remove closed <system-reminder> blocks. A str.find loop, not a lazy regex: with many
+    unclosed openers the regex rescanned to the end of the text from each one (quadratic)."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        start = text.find(_REMINDER_OPEN, pos)
+        if start < 0:
+            break
+        end = text.find(_REMINDER_CLOSE, start)
+        if end < 0:
+            break  # no closing tag after this opener, so none after any later one either
+        out.append(text[pos:start])
+        pos = end + len(_REMINDER_CLOSE)
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def format_tag(entry: Entry) -> str:
     if entry.epoch is None:
         return f"[{entry.role}]"
@@ -273,7 +292,7 @@ def format_tag(entry: Entry) -> str:
 def clean(text: str, max_chars: int) -> str:
     """Strip, bound, scrub, truncate. Slicing generously before scrubbing bounds the regex
     work on huge dumps; scrubbing before the final cut guarantees the output is scrubbed."""
-    text = _SYSTEM_REMINDER.sub("", text).strip()
+    text = strip_system_reminders(text).strip()
     if not text:
         return ""
     cap = max(max_chars * _RAW_SLACK, 8000)
