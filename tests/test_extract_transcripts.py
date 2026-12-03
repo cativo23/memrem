@@ -213,6 +213,16 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("MIIEvQIBADAN", out)
 
+    def test_non_object_json_lines_are_skipped(self):
+        # One valid-but-unexpected JSON line must not abort the whole extraction.
+        good = {"type": "user", "message": {"role": "user", "content": "keep me"}}
+        lines = ["[]", '"just a string"', "42", '{"message": "not a dict"}', json.dumps(good)]
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "s.jsonl").write_text("\n".join(lines) + "\n")
+            rc, out = self._run(Path(d))
+        self.assertEqual(rc, 0)
+        self.assertIn("keep me", out)
+
 
 if __name__ == "__main__":
     unittest.main()
