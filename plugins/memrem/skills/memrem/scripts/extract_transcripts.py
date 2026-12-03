@@ -349,7 +349,7 @@ def collect(path: Path, cutoff: float, max_chars: int, include_tools: bool) -> l
             msg = record.get("message")
             if not isinstance(msg, dict):
                 msg = {}
-            role = msg.get("role") or record.get("type")
+            role = record.get("type")  # the record type decides: api-request-blob copies carry message roles too
             if role not in ("user", "assistant"):
                 continue
             epoch = parse_ts(record.get("timestamp"))
