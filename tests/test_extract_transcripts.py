@@ -245,7 +245,7 @@ class TestEndToEnd(unittest.TestCase):
             (base / "s.jsonl").write_text(json.dumps(line) + "\n")
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc = ext.main([str(base), "--days", "3650"])
+                rc = ext.main([str(base), "--days", "3650", "--include-tools"])
             out = buf.getvalue()
             self.assertEqual(rc, 0)
             self.assertNotIn("sk_live_abcd1234", out)
@@ -257,7 +257,7 @@ class TestEndToEnd(unittest.TestCase):
 
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = ext.main([str(base), "--days", "3650", *extra])
+            rc = ext.main([str(base), "--days", "3650", "--include-tools", *extra])
         return rc, buf.getvalue()
 
     def test_pem_cut_by_length_cap_does_not_leak_body(self):
@@ -395,7 +395,7 @@ class TestNoise(unittest.TestCase):
 
     def test_tool_result_with_sentinel_dropped(self):
         _, out = self._out([_tool(ext.SENTINEL + " old dump with old facts"),
-                            _tool("fresh tool output")])
+                            _tool("fresh tool output")], "--include-tools")
         self.assertNotIn("old dump with old facts", out)
         self.assertIn("fresh tool output", out)
 
@@ -419,6 +419,55 @@ class TestNoise(unittest.TestCase):
         after = int(time.time())
         started = int(_re.search(r"run_started=(\d+)", out).group(1))
         self.assertTrue(before <= started <= after, (before, started, after))
+
+
+class TestBudget(unittest.TestCase):
+    """Tool results are opt-in; total output is capped, keeping the newest messages."""
+
+    @staticmethod
+    def _msg(i):
+        return f"msg{i} " + "z" * 95  # exactly 100 chars, survives scrubbing unchanged
+
+    def _three_sessions(self, d):
+        now = time.time()
+        for i in range(3):  # older file first: msg0 oldest, msg2 newest
+            _write(d, f"s{i}.jsonl", [_user(self._msg(i))], mtime=now - 300 + i * 100)
+
+    def test_tools_off_by_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "s.jsonl", [_tool("tool says hi")])
+            _, off = _main(d, "--days", "7")
+            _, on = _main(d, "--days", "7", "--include-tools")
+        self.assertNotIn("tool says hi", off)
+        self.assertIn("tool says hi", on)
+
+    def test_budget_keeps_newest(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._three_sessions(d)
+            rc, out = _main(d, "--days", "7", "--max-total-chars", "250")
+        self.assertEqual(rc, 0)
+        self.assertNotIn(self._msg(0), out)
+        self.assertIn(self._msg(1), out)
+        self.assertIn(self._msg(2), out)
+        self.assertIn("(budget reached: 1 older message(s) omitted)", out)
+
+    def test_budget_zero(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._three_sessions(d)
+            rc, out = _main(d, "--days", "7", "--max-total-chars", "0")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith(ext.SENTINEL))
+        self.assertIn("(budget reached: 3 older message(s) omitted)", out)
+        self.assertNotIn("msg", out)
+
+    def test_negative_budget_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, _ = _main(d, "--max-total-chars", "-1")
+        self.assertEqual(rc, 2)
+
+    def test_select_within_budget_unit(self):
+        e = ext.Entry("a", None, "USER", "x" * 10)
+        self.assertEqual(ext.select_within_budget([e, e, e], 25), ([e, e], 1))
 
 
 if __name__ == "__main__":

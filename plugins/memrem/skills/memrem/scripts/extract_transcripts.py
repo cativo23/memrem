@@ -4,7 +4,7 @@ memrem — transcript extractor + secret scrubber.
 
 Reads Claude Code session transcripts (`*.jsonl`) from a project dir, filters to a
 recency window, extracts the consolidation-relevant text (user prompts, assistant
-text, and — scrubbed — tool results), and prints it labeled for the skill to reason
+text, and — on request, scrubbed — tool results), and prints it labeled for the skill to reason
 over. Secrets are redacted ON INGEST so they never reach the model's context.
 
 This is *best-effort mechanical redaction of common credential shapes* — not a
@@ -12,17 +12,27 @@ guarantee. PHI (names, diagnoses) is not regex-detectable and is left to the ski
 judgment (and a write-back re-scrub). Bias is intentionally toward over-redaction.
 
 Usage:
-    python3 extract_transcripts.py <transcripts_dir> [--days N] [--since-epoch F] [--max-chars N]
+    python3 extract_transcripts.py <transcripts_dir> [--days N] [--since-epoch F]
+        [--max-chars N] [--max-total-chars N] [--include-tools]
 
 Args:
-    transcripts_dir   Dir containing <session>.jsonl (e.g. ~/.claude/projects/<slug>/)
-    --days N          Only files modified within the last N days (default 7). Must be >= 0.
-    --since-epoch F   Override: only files with mtime >= F (epoch seconds). Takes
-                      precedence over --days.
-    --max-chars N     Truncate each emitted message to N chars (default 2000).
+    transcripts_dir      Dir containing <session>.jsonl (e.g. ~/.claude/projects/<slug>/)
+    --days N             Only messages from the last N days (default 7). Must be >= 0.
+    --since-epoch F      Override: only messages at or after F (epoch seconds). Takes
+                         precedence over --days.
+    --max-chars N        Truncate each emitted message to N chars (default 2000).
+    --max-total-chars N  Cap on total message text (default 200000); the newest
+                         messages are kept. Must be >= 0.
+    --include-tools      Also emit (scrubbed) tool results. Off by default: they are
+                         most of the volume and most of the secret/PHI surface.
 
-Output is plain text grouped by file, with [USER]/[ASSISTANT]/[TOOL] tags, to stdout.
-Diagnostics go to stderr. Exit 0 normally, 2 on a bad directory argument.
+Output (stdout): a header line
+    memrem-extract:v1 window_start=<UTC ISO> run_started=<epoch>
+(run_started is the next run's cutoff), an optional "(budget reached: …)" note, then
+messages grouped by file, tagged [USER|ASSISTANT|TOOL YYYY-MM-DD HH:MMZ].
+Skipped: harness records (isMeta, compaction summaries, side-chains), <system-reminder>
+blocks, tool_use inputs, and tool results that contain an earlier memrem dump.
+Diagnostics go to stderr. Exit 0 normally, 2 on a bad argument.
 """
 from __future__ import annotations
 
@@ -301,9 +311,20 @@ def collect(path: Path, cutoff: float, max_chars: int, include_tools: bool) -> l
                 add(epoch, "ASSISTANT", text)
             else:  # user turn: may carry a real prompt and/or tool results
                 add(epoch, "USER", text)
-                if SENTINEL not in tool_text:
+                if include_tools and SENTINEL not in tool_text:
                     add(epoch, "TOOL", tool_text)
     return entries
+
+
+def select_within_budget(entries: list[Entry], budget: int) -> tuple[list[Entry], int]:
+    """Keep the newest entries whose texts fit in `budget` chars, in their original
+    (chronological) order. Returns (kept, number omitted)."""
+    total = 0
+    start = len(entries)
+    while start > 0 and total + len(entries[start - 1].text) <= budget:
+        start -= 1
+        total += len(entries[start].text)
+    return entries[start:], start
 
 
 def iter_recent(base: Path, cutoff: float) -> Iterable[Path]:
@@ -327,10 +348,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--days", type=int, default=7, help="recency window in days (>= 0)")
     ap.add_argument("--since-epoch", type=float, default=None, help="mtime >= this epoch (overrides --days)")
     ap.add_argument("--max-chars", type=int, default=2000, help="truncate each message to N chars")
+    ap.add_argument("--max-total-chars", type=int, default=200_000,
+                    help="cap on total message text; the newest messages are kept (>= 0)")
+    ap.add_argument("--include-tools", action="store_true",
+                    help="also emit (scrubbed) tool results; off by default")
     args = ap.parse_args(argv)
 
     if args.days < 0:
         print("ERROR: --days must be >= 0", file=sys.stderr)
+        return 2
+    if args.max_total_chars < 0:
+        print("ERROR: --max-total-chars must be >= 0", file=sys.stderr)
         return 2
 
     base = Path(args.transcripts_dir).expanduser()
@@ -347,13 +375,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"(no transcripts modified since cutoff in {base})", file=sys.stderr)
         return 0
 
-    for path in files:
-        entries = collect(path, cutoff, args.max_chars, include_tools=True)
-        if not entries:
-            continue
-        print(f"\n########## {path.name} ##########")
-        for entry in entries:
-            print(f"\n{format_tag(entry)} {entry.text}")
+    entries: list[Entry] = []
+    for path in files:  # oldest file first, so the newest messages sit at the end
+        entries.extend(collect(path, cutoff, args.max_chars, args.include_tools))
+    kept, omitted = select_within_budget(entries, args.max_total_chars)
+    if omitted:
+        print(f"(budget reached: {omitted} older message(s) omitted)")
+    current_file = None
+    for entry in kept:
+        if entry.file != current_file:
+            current_file = entry.file
+            print(f"\n########## {entry.file} ##########")
+        print(f"\n{format_tag(entry)} {entry.text}")
     return 0
 
 
