@@ -157,6 +157,11 @@ def scrub(s: str) -> str:
     return s
 
 
+def _as_text(value: object) -> str:
+    """A block's "text" as a string; anything else (None, numbers) counts as no text."""
+    return value if isinstance(value, str) else ""
+
+
 def _text_from(content: object) -> str:
     """Recursively pull human-readable text out of a message/tool_result content."""
     if content is None:
@@ -165,11 +170,11 @@ def _text_from(content: object) -> str:
         return content
     if isinstance(content, dict):
         if content.get("type") == "text":
-            return content.get("text", "")
+            return _as_text(content.get("text"))
         # tool_result wrapper or unknown dict that carries nested content
         if "content" in content:
             return _text_from(content["content"])
-        return content.get("text", "")
+        return _as_text(content.get("text"))
     if isinstance(content, list):
         return "\n".join(_text_from(b) for b in content)
     return ""
@@ -190,7 +195,7 @@ def extract_blocks(content: object) -> tuple[str, str]:
                 continue
             t = b.get("type")
             if t == "text":
-                user_parts.append(b.get("text", ""))
+                user_parts.append(_as_text(b.get("text")))
             elif t == "tool_result":
                 tool_parts.append(_text_from(b.get("content")))
             # tool_use / image / other: intentionally skipped
