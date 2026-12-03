@@ -418,6 +418,17 @@ class TestNoise(unittest.TestCase):
         self.assertIn("this", out)
         self.assertNotIn("drop me", out)
 
+    def test_unclosed_system_reminders_are_linear(self):
+        # Many unclosed openers (~1 MB) must not make stripping quadratic.
+        text = "<system-reminder> " + "y" * 40
+        start = time.perf_counter()
+        ext.clean(text * 16000, 2000)
+        self.assertLess(time.perf_counter() - start, 1.0)
+
+    def test_unclosed_system_reminder_text_is_kept(self):
+        # Without a closing tag there is no block to remove; the text stays.
+        self.assertIn("visible", ext.clean("<system-reminder> visible", 2000))
+
     def test_tool_result_with_sentinel_dropped(self):
         _, out = self._out([_tool(ext.SENTINEL + " old dump with old facts"),
                             _tool("fresh tool output")], "--include-tools")
