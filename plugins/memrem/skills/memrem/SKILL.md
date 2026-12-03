@@ -67,8 +67,8 @@ should be reflected in memory.
 
 1. **Extract + scrub transcripts using the bundled script** (do NOT write your own parser to
    `/tmp`). The skill ships `scripts/extract_transcripts.py`, which reads the project's
-   `*.jsonl` within a recency window, extracts USER / ASSISTANT / (scrubbed) tool-result
-   text, and redacts secrets on ingest. Invoke it via the skill-dir variable so it resolves
+   `*.jsonl`, keeps the messages inside the recency window, extracts USER / ASSISTANT text,
+   and redacts secrets on ingest. Invoke it via the skill-dir variable so it resolves
    regardless of cwd:
 
    ```bash
@@ -79,6 +79,20 @@ should be reflected in memory.
    When a `last_consolidated_epoch` exists in `state.json`, pass it as
    `--since-epoch <epoch>` instead of `--days 7`, so the window starts exactly there.
    (Pass the **epoch number**, not the ISO date — `--since-epoch` takes epoch seconds.)
+
+   Reading the output:
+   - The **first line** is `memrem-extract:v1 window_start=<UTC> run_started=<epoch>`.
+     **Remember `run_started`** — it becomes the next cutoff in Phase 4.7.
+   - Each message is tagged `[USER|ASSISTANT YYYY-MM-DD HH:MMZ]` (UTC). Use these times for
+     recency-wins in Phase 3; an untagged time means the record had none.
+   - A `(budget reached: N older message(s) omitted)` line means the output was capped
+     (`--max-total-chars`, default 200000) and only the newest messages are shown. Say so
+     in the summary; do not re-run to fetch the rest unless the user asks.
+   - Tool results are **off by default**. Add `--include-tools` only if the user asks for
+     it; they are most of the volume and most of the secret/PHI surface.
+   - memrem's own earlier runs, skill bodies, compaction summaries and `<system-reminder>`
+     blocks are already filtered out.
+
    The script does **best-effort mechanical redaction of common credential shapes** (API keys,
    provider tokens, JWTs, PEM blocks, connection strings, `.env`-style assignments,
    `Authorization`/`Bearer`, high-entropy hex, emails) before any content reaches you. It is
@@ -149,8 +163,10 @@ Working on the in-memory set of existing facts + clean candidates:
    **once, immediately before the first write**. If any mtime changed, **abort before writing**
    and tell the user another session modified memory mid-run. If clean, perform all writes in
    one batch without re-stating between them.
-7. Update `memory/_memrem/state.json` with both the new `last_consolidated` (ISO date) and
-   `last_consolidated_epoch` (epoch seconds). This marker lives in the sidecar — never in
+7. Update `memory/_memrem/state.json`: `last_consolidated_epoch` = the extractor header's
+   `run_started` (Phase 2.1), and `last_consolidated` = that moment's UTC date (ISO). **Not**
+   the time of writing — messages other sessions wrote while this run worked are newer than
+   `run_started`, so the next run still sees them. This marker lives in the sidecar — never in
    `MEMORY.md` (rebuilt) or a memory file (Claude may clobber it).
 
 ---
