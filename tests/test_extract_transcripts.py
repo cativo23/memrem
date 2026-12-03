@@ -451,6 +451,22 @@ class TestBudget(unittest.TestCase):
         self.assertIn(self._msg(2), out)
         self.assertIn("(budget reached: 1 older message(s) omitted)", out)
 
+    def test_budget_keeps_newest_messages_across_files(self):
+        # Ranking is by message time, not file mtime: an active long session (newest mtime)
+        # must not keep its 6-day-old message ahead of yesterday's message in another file.
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "a.jsonl", [_user("A-six-days-ago " + "z" * 80, _iso(now - 6 * 86400)),
+                                  _user("A-one-hour-ago " + "z" * 80, _iso(now - 3600))],
+                   mtime=now - 3600)
+            _write(d, "b.jsonl", [_user("B-yesterday " + "z" * 83, _iso(now - 86400))],
+                   mtime=now - 86400)
+            _, out = _main(d, "--days", "7", "--max-total-chars", "200")
+        self.assertIn("A-one-hour-ago", out)
+        self.assertIn("B-yesterday", out)
+        self.assertNotIn("A-six-days-ago", out)
+        self.assertIn("(budget reached: 1 older message(s) omitted)", out)
+
     def test_budget_zero(self):
         with tempfile.TemporaryDirectory() as d:
             self._three_sessions(d)
