@@ -414,6 +414,16 @@ class TestNoise(unittest.TestCase):
         self.assertNotIn("Base directory for this skill", out)
         self.assertIn("real prompt", out)
 
+    def test_only_user_and_assistant_record_types_count(self):
+        # Claude Code also stores raw API request copies ("api-request-blob") whose message
+        # has role user/assistant: duplicates of the conversation (skill bodies included),
+        # undated. The record's own type decides, not the message role.
+        blob = {"type": "api-request-blob", "hash": "h",
+                "message": {"role": "user", "content": "Base directory for this skill: x"}}
+        _, out = self._out([blob, _user("real prompt")])
+        self.assertNotIn("Base directory for this skill", out)
+        self.assertIn("real prompt", out)
+
     def test_compact_summary_and_sidechain_skipped(self):
         _, out = self._out([_user("summary of earlier turns", isCompactSummary=True),
                             _user("subagent chatter", isSidechain=True),
