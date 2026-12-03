@@ -282,6 +282,19 @@ def strip_system_reminders(text: str) -> str:
     return "".join(out)
 
 
+# Message text may quote anything (web pages, files, other transcripts). Only the
+# extractor may produce structure, so inside a message every role tag is marked as quoted
+# and every continuation line is prefixed: no message line can start at column 0 and pose
+# as a tag, a file header, the run header or the budget note.
+_ROLE_TAG = re.compile(r'\[(USER|ASSISTANT|TOOL)\b')
+CONTINUATION = "  | "
+
+
+def quote_structure(text: str) -> str:
+    text = _ROLE_TAG.sub(r'[quoted-\1', text)
+    return text.replace("\n", "\n" + CONTINUATION)
+
+
 def format_tag(entry: Entry) -> str:
     if entry.epoch is None:
         return f"[{entry.role}]"
@@ -301,7 +314,7 @@ def clean(text: str, max_chars: int) -> str:
     text = scrub(text)
     if len(text) > max_chars:
         text = text[:max_chars] + " …[trunc]"
-    return text
+    return quote_structure(text)
 
 
 def collect(path: Path, cutoff: float, max_chars: int, include_tools: bool) -> list[Entry]:
