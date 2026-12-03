@@ -186,6 +186,17 @@ class TestExtractBlocks(unittest.TestCase):
         self.assertEqual(user, "")
         self.assertEqual(tool, "")
 
+    def test_non_string_text_is_ignored(self):
+        # A malformed block ({"text": 5}) must not raise and abort the extraction.
+        content = [
+            {"type": "text", "text": 5},
+            {"type": "text", "text": "kept"},
+            {"type": "tool_result", "content": [{"type": "text", "text": None}]},
+        ]
+        user, tool = ext.extract_blocks(content)
+        self.assertEqual(user, "kept")
+        self.assertEqual(tool, "")
+
     def test_dict_content(self):
         user, _ = ext.extract_blocks({"type": "text", "text": "single block"})
         self.assertEqual(user, "single block")
