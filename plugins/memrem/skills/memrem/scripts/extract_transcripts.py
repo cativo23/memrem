@@ -200,7 +200,11 @@ def main(argv: list[str] | None = None) -> int:
                     record = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                msg = record.get("message", {}) or {}
+                if not isinstance(record, dict):
+                    continue  # valid JSON but not a transcript record — skip, don't crash
+                msg = record.get("message")
+                if not isinstance(msg, dict):
+                    msg = {}
                 role = msg.get("role") or record.get("type")
                 if role not in ("user", "assistant"):
                     continue
