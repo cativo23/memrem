@@ -40,9 +40,13 @@ SCRUB: list[tuple[re.Pattern[str], str]] = [
     # PEM private key blocks (multiline; the whole JSONL line is in memory so [\s\S] is safe)
     (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----'),
      '[REDACTED-PEM]'),
-    # Provider tokens
-    (re.compile(r'sk[-_][A-Za-z0-9]{10,}'), '[REDACTED-KEY]'),               # OpenAI sk- / sk_
+    # Unterminated PEM (END marker lost to length truncation): redact to the end of the text.
+    (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*'), '[REDACTED-PEM]'),
+    # Provider tokens. Stripe first so it keeps its own label.
     (re.compile(r'\b(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{16,}'), '[REDACTED-STRIPE]'),
+    # OpenAI / Anthropic: sk-, sk_, sk-proj-…, sk-ant-api03-…  The leading \b keeps
+    # words like "risk-assessment" or "task_management" intact.
+    (re.compile(r'\bsk[-_][A-Za-z0-9_-]{20,}'), '[REDACTED-KEY]'),
     (re.compile(r'\bxox[baprs]-[A-Za-z0-9-]{10,}'), '[REDACTED-SLACK]'),
     (re.compile(r'\bgithub_pat_[A-Za-z0-9_]{30,}'), '[REDACTED-GH]'),
     (re.compile(r'\bgh[pousr]_[A-Za-z0-9]{20,}'), '[REDACTED-GH]'),
@@ -53,16 +57,26 @@ SCRUB: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r'\bAIza[0-9A-Za-z_-]{20,}'), '[REDACTED-GOOGLE]'),
     (re.compile(r'\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+'), '[REDACTED-JWT]'),
     # Auth headers / bearer
-    (re.compile(r'(?i)\bAuthorization\s*:\s*\S+'), 'Authorization: [REDACTED]'),
-    (re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._-]+'), 'Bearer [REDACTED]'),
+    # Whole header value: schemes like "Token <x>" or "Basic <x>" put the secret after a space.
+    (re.compile(r'(?i)\bAuthorization\s*:[^\n]*'), 'Authorization: [REDACTED]'),
+    # Case-sensitive + min length so prose ("the bearer of bad news") survives.
+    (re.compile(r'\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*'), 'Bearer [REDACTED]'),
     # Connection strings + basic-auth-in-URL (user:pass@host)
     (re.compile(r'(?i)\b(?:postgres|postgresql|mysql|mongodb|redis|amqp)://\S+'), '[REDACTED-CONN]'),
     (re.compile(r'://[^/\s:@]+:[^/\s@]+@'), '://[REDACTED-AUTH]@'),
-    # Keyword = value (broadened: also pass/pwd/key/cred/auth/priv substrings)
-    (re.compile(r'(?i)\b([\w-]*(?:password|passwd|pwd|secret|api[_-]?key|token|client[_-]?secret|cred|auth|priv)[\w-]*)\b\s*[=:]\s*\S+'),
-     r'\1=[REDACTED]'),
-    # Generic .env / shell upper-snake assignment (value-redact) — catches DB_PASS=, APP_KEY=
-    (re.compile(r'(?im)^\s*([A-Z][A-Z0-9_]{2,})\s*=\s*\S+'), r'\1=[REDACTED]'),
+    # Secret-named key = / : value. The keyword must be a whole segment of the key name
+    # (x-auth-token, DB_PASSWORD, api_key), so "author:", "credits:", "tokens:" survive.
+    # The key may be quoted (JSON/YAML); a quoted value is redacted whole, an unquoted one
+    # to end of line (multi-word passwords).
+    (re.compile(r'(?i)\b((?:[a-z0-9]+[_-])*'
+                r'(?:password|passwd|pwd|secret|token|api[_-]?key|apikey|credentials?|auth|private[_-]?key)'
+                r'(?:[_-][a-z0-9]+)*)\b'
+                r'(["\']?\s*[=:]\s*)'
+                r'("[^"\n]*"|\'[^\'\n]*\'|[^\n]+)'),
+     r'\1\2[REDACTED]'),
+    # Generic .env / shell UPPER_SNAKE assignment (value-redact) — catches DB_PASS=, APP_KEY=.
+    # Case-sensitive on purpose: lowercase code like "version = 1.2.3" is not a secret.
+    (re.compile(r'(?m)^\s*([A-Z][A-Z0-9_]{2,})\s*=\s*\S+'), r'\1=[REDACTED]'),
     # High-entropy hex blobs (>=32 hex chars) — likely keys/hashes
     (re.compile(r'\b[0-9a-fA-F]{32,}\b'), '[REDACTED-HEX]'),
     # Emails: require an alphabetic TLD so version specs like foo@1.2.3 are NOT matched.

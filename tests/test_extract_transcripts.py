@@ -29,50 +29,66 @@ class TestScrub(unittest.TestCase):
     # Synthetic secrets, assembled from FRAGMENTS so no contiguous credential-shaped
     # literal exists in source. Concatenated at runtime they match our regexes, but the
     # split source avoids tripping GitHub secret scanning on our own test fixtures.
+    # (name, payload, secret_part): secret_part must be ABSENT from the scrubbed output.
+    # Asserting absence (not just that "REDACTED" appears) catches partial leaks.
     REDACTED = [
-        ("openai_hyphen", "sk-" + "abc123def456ghi789jkl"),
-        ("openai_underscore", "sk_" + "abc123def456ghi789jkl"),
-        ("stripe_live", "sk_" + "live_" + "abcd1234efgh5678ijkl"),
-        ("stripe_restricted", "rk_" + "test_" + "abcd1234efgh5678ijkl"),
-        ("slack", "xox" + "b-1234567890-abcdefghij"),
-        ("github_classic", "ghp" + "_abcdefghijklmnopqrstuvwxyz0123456789"),
-        ("github_fine", "github" + "_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop"),
-        ("sendgrid", "SG." + "abcdefghij1234567890." + "abcdefghij1234567890xyz"),
-        ("mailgun", "key-" + "0123456789abcdef" * 2),
-        ("aws_access", "AKIA" + "IOSFODNN7EXAMPLE"),
-        ("aws_secret", "aws_secret_access_key = " + "wJalrXUtnFEMIabcdEXAMPLEKEY"),
-        ("google", "AIza" + "SyA0123456789abcdefghijklmnopqrstu"),
-        ("jwt", "eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0In0." + "abcDEF"),
-        ("authorization", "Authorization: Token " + "deadbeef1234"),
-        ("bearer", "Bearer " + "abc.def.ghi"),
-        ("conn_postgres", "postgres" + "://u:p@host:5432/db"),
-        ("basic_auth_url", "https://user:" + "p4ss@host.com/x"),
-        ("env_dbpass", "DB_PASS=" + "supersecret123"),
-        ("env_appkey", "APP_KEY=" + "base64:abcd1234EFGH=="),
-        ("kw_token", "token: " + "abc123def456"),
-        ("hex_blob", "deadbeef" * 4 + "0123"),
-        ("email", "carlos@" + "example.com"),
-        ("pem", "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIabc\n" + "-----END RSA PRIVATE KEY-----"),
+        ("openai_hyphen", "sk-" + "abc123def456ghi789jkl", "abc123def456"),
+        ("openai_underscore", "sk_" + "abc123def456ghi789jkl", "abc123def456"),
+        ("openai_project", "sk-" + "proj-" + "AbCdEfGhIjKlMnOp_QrStUvWxYz012345", "AbCdEfGhIjKl"),
+        ("anthropic", "sk-" + "ant-api03-" + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789", "AbCdEfGhIjKl"),
+        ("stripe_live", "sk_" + "live_" + "abcd1234efgh5678ijkl", "abcd1234efgh"),
+        ("stripe_restricted", "rk_" + "test_" + "abcd1234efgh5678ijkl", "abcd1234efgh"),
+        ("slack", "xox" + "b-1234567890-abcdefghij", "1234567890-abcdefghij"),
+        ("github_classic", "ghp" + "_abcdefghijklmnopqrstuvwxyz0123456789", "abcdefghijklmnop"),
+        ("github_fine", "github" + "_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop", "11ABCDEFG0123456789"),
+        ("sendgrid", "SG." + "abcdefghij1234567890." + "abcdefghij1234567890xyz", "abcdefghij1234567890"),
+        ("mailgun", "key-" + "0123456789abcdef" * 2, "0123456789abcdef"),
+        ("aws_access", "AKIA" + "IOSFODNN7EXAMPLE", "IOSFODNN7EXAMPLE"),
+        ("aws_secret", "aws_secret_access_key = " + "wJalrXUtnFEMIabcdEXAMPLEKEY", "wJalrXUtnFEMI"),
+        ("google", "AIza" + "SyA0123456789abcdefghijklmnopqrstu", "SyA0123456789"),
+        ("jwt", "eyJ" + "hbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxMjM0In0." + "abcDEF", "eyJzdWIiOiIxMjM0In0"),
+        ("authorization", "Authorization: Token " + "deadbeef1234", "deadbeef1234"),
+        ("bearer", "Bearer " + "abc.def.ghi", "abc.def.ghi"),
+        ("conn_postgres", "postgres" + "://u:p@host:5432/db", "host:5432"),
+        ("basic_auth_url", "https://user:" + "p4ss@host.com/x", "p4ss"),
+        ("env_dbpass", "DB_PASS=" + "supersecret123", "supersecret123"),
+        ("env_appkey", "APP_KEY=" + "base64:abcd1234EFGH==", "abcd1234EFGH"),
+        ("kw_token", "token: " + "abc123def456", "abc123def456"),
+        ("kw_multiword", "password: " + "correct horse battery staple", "horse battery"),
+        ("json_password", '{"password": "' + 'hunter2xyz"}', "hunter2xyz"),
+        ("json_api_key", '{"api_key": "' + 'zzzzqqqqwwww1111"}', "zzzzqqqqwwww1111"),
+        ("header_auth_token", "x-auth-token: " + "abcdef123456", "abcdef123456"),
+        ("hex_blob", "deadbeef" * 4 + "0123", "deadbeef" * 4),
+        ("email", "carlos@" + "example.com", "carlos@"),
+        ("pem", "-----BEGIN RSA PRIVATE KEY-----\n" + "MIIabc\n" + "-----END RSA PRIVATE KEY-----", "MIIabc"),
     ]
 
+    # (name, text): must come out byte-identical — over-redaction destroys the facts memrem keeps.
     PRESERVED = [
         ("package_spec", "npm i foo@1.2.3"),
         ("plain_fact", "Carlos is Tech Lead at Blue Medical, prefers decisive answers"),
         ("version", "Laravel 13.8 with React/Vite PWA"),
         ("scoped_pkg", "install @angular/core@21"),
+        ("hyphen_word_with_sk", "we finished the risk-assessments for the desk-reservations"),
+        ("underscore_word_with_sk", "the task_management_module ships"),
+        ("author_field", "author: Carlos Cativo"),
+        ("credits_field", "credits: 50 percent of weekly usage"),
+        ("tokens_field", "context window tokens: 200000"),
+        ("lowercase_assignment", "version = 1.2.3"),
+        ("bearer_prose", "the bearer of bad news"),
     ]
 
     def test_secrets_redacted(self):
-        for name, payload in self.REDACTED:
+        for name, payload, secret_part in self.REDACTED:
             with self.subTest(secret=name):
                 out = ext.scrub(payload)
-                self.assertIn("REDACTED", out, f"{name} leaked: {out!r}")
+                self.assertNotIn(secret_part, out, f"{name} leaked: {out!r}")
+                self.assertIn("REDACTED", out, f"{name} not marked: {out!r}")
 
     def test_legit_facts_preserved(self):
         for name, payload in self.PRESERVED:
             with self.subTest(fact=name):
-                out = ext.scrub(payload)
-                self.assertNotIn("REDACTED", out, f"{name} over-redacted: {out!r}")
+                self.assertEqual(ext.scrub(payload), payload, f"{name} over-redacted")
 
     def test_pem_block_fully_consumed(self):
         out = ext.scrub("-----BEGIN PRIVATE KEY-----\nSECRETBODY\n-----END PRIVATE KEY-----")
@@ -173,6 +189,29 @@ class TestEndToEnd(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertNotIn("sk_live_abcd1234", out)
             self.assertIn("REDACTED", out)
+
+    def _run(self, base: Path, *extra: str) -> tuple[int, str]:
+        import io
+        import contextlib
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ext.main([str(base), "--days", "3650", *extra])
+        return rc, buf.getvalue()
+
+    def test_pem_cut_by_length_cap_does_not_leak_body(self):
+        # A PEM block whose END marker lies past the pre-scrub length cap must still be
+        # redacted: the body must never reach the output.
+        body = "\n".join(["MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"] * 400)
+        text = ("x" * 1500 + "\n-----BEGIN " + "PRIVATE KEY-----\n" + body
+                + "\n-----END " + "PRIVATE KEY-----")
+        line = {"type": "user",
+                "message": {"role": "user", "content": [{"type": "tool_result", "content": text}]}}
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "s.jsonl").write_text(json.dumps(line) + "\n")
+            rc, out = self._run(Path(d))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("MIIEvQIBADAN", out)
 
 
 if __name__ == "__main__":
