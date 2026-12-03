@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 import time
@@ -226,6 +227,10 @@ _SYSTEM_REMINDER = re.compile(r'<system-reminder>[\s\S]*?</system-reminder>')
 _NOISE_FLAGS = ("isMeta", "isCompactSummary", "isSidechain")
 
 
+# Largest epoch datetime can render (9999-12-31T23:59:59Z).
+_MAX_EPOCH = 253402300799
+
+
 class Entry(NamedTuple):
     """One message ready to print: `text` is already cleaned and scrubbed."""
     file: str
@@ -252,7 +257,10 @@ def parse_ts(value: object) -> float | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    epoch = dt.timestamp()
+    # A value can parse yet sit outside what can be rendered back (year 9999 with a
+    # negative offset): treat it as undated rather than crash when tagging.
+    return epoch if 0 <= epoch <= _MAX_EPOCH else None
 
 
 def format_tag(entry: Entry) -> str:
@@ -380,7 +388,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: not a directory: {base}", file=sys.stderr)
         return 2
 
-    cutoff = args.since_epoch if args.since_epoch is not None else (time.time() - args.days * 86400)
+    if args.since_epoch is not None and not (
+            math.isfinite(args.since_epoch) and 0 <= args.since_epoch <= _MAX_EPOCH):
+        print("ERROR: --since-epoch must be an epoch between 0 and 253402300799", file=sys.stderr)
+        return 2
+
+    # Clamped at 0 so a huge --days still yields a printable window start.
+    cutoff = args.since_epoch if args.since_epoch is not None else max(0.0, time.time() - args.days * 86400)
     window_start = datetime.fromtimestamp(cutoff, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"{SENTINEL} window_start={window_start} run_started={run_started}")
 

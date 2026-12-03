@@ -327,6 +327,31 @@ class TestWindow(unittest.TestCase):
         self.assertIsNone(ext.parse_ts(None))
         self.assertIsNone(ext.parse_ts(5))
 
+    def test_out_of_range_timestamp_counts_as_undated(self):
+        # Parses as ISO, but its epoch is beyond what datetime can render: treat as no
+        # timestamp, keep the record, and never crash the run.
+        self.assertIsNone(ext.parse_ts("9999-12-31T23:59:59-23:59"))
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "s.jsonl", [_user("far future", "9999-12-31T23:59:59-23:59"),
+                                  _user("normal")])
+            rc, out = _main(d, "--days", "7")
+        self.assertEqual(rc, 0)
+        self.assertIn("[USER] far future", out)
+        self.assertIn("normal", out)
+
+    def test_unusable_since_epoch_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            for bad in ("nan", "inf", "-inf", "1e20", "-1"):
+                with self.subTest(since_epoch=bad):
+                    rc, _ = _main(d, f"--since-epoch={bad}")
+                    self.assertEqual(rc, 2)
+
+    def test_huge_days_window_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, out = _main(d, "--days", "1000000000")
+        self.assertEqual(rc, 0)
+        self.assertIn("window_start=1970-01-01T00:00:00Z", out)
+
     def test_old_record_in_recent_file_is_excluded(self):
         now = time.time()
         with tempfile.TemporaryDirectory() as d:
