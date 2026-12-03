@@ -86,6 +86,11 @@ class TestSkillFrontmatter(unittest.TestCase):
         self.assertIn("run_started", self.text)
         self.assertIn("--include-tools", self.text)
 
+    def test_skill_explains_quoted_message_content(self):
+        # The model must know continuation lines and [quoted-…] tags are message content.
+        self.assertIn("[quoted-", self.text)
+        self.assertIn("  | ", self.text)
+
 
 if __name__ == "__main__":
     unittest.main()
