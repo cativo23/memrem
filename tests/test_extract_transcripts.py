@@ -285,5 +285,77 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("keep me", out)
 
 
+def _user(text, ts=None, **flags):
+    """A user transcript record; `ts` is an ISO timestamp string or None."""
+    rec = {"type": "user", "message": {"role": "user", "content": text}, **flags}
+    if ts is not None:
+        rec["timestamp"] = ts
+    return rec
+
+
+def _iso(epoch):
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(epoch, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _write(base, name, records, mtime=None):
+    p = Path(base) / name
+    p.write_text("".join(json.dumps(r) + "\n" for r in records))
+    if mtime is not None:
+        os.utime(p, (mtime, mtime))
+    return p
+
+
+def _main(*argv):
+    import io
+    import contextlib
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = ext.main([str(a) for a in argv])
+    return rc, buf.getvalue()
+
+
+class TestWindow(unittest.TestCase):
+    """The window applies per message (its timestamp), not per file."""
+
+    def test_parse_ts_formats(self):
+        self.assertEqual(ext.parse_ts("2026-12-03T15:07:36.918Z"), 1796310456.918)
+        self.assertEqual(ext.parse_ts("2026-12-03T15:07:36.918+00:00"), 1796310456.918)
+        self.assertEqual(ext.parse_ts("2026-12-03T15:07:36Z"), 1796310456.0)
+        self.assertIsNone(ext.parse_ts("garbage"))
+        self.assertIsNone(ext.parse_ts(None))
+        self.assertIsNone(ext.parse_ts(5))
+
+    def test_old_record_in_recent_file_is_excluded(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "s.jsonl", [_user("old fact", _iso(now - 30 * 86400)),
+                                  _user("new fact", _iso(now - 3600))])
+            rc, out = _main(d, "--days", "7")
+        self.assertEqual(rc, 0)
+        self.assertIn("new fact", out)
+        self.assertNotIn("old fact", out)
+
+    def test_record_without_timestamp_is_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "s.jsonl", [_user("undated fact")])
+            _, out = _main(d, "--days", "7")
+        self.assertIn("[USER] undated fact", out)
+
+    def test_tag_carries_utc_time(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "s.jsonl", [_user("dated fact", "2026-12-03T15:07:36.918Z")])
+            _, out = _main(d, "--since-epoch", "0")
+        self.assertIn("[USER 2026-12-03 15:07Z] dated fact", out)
+
+    def test_file_with_only_old_records_prints_no_section(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as d:
+            _write(d, "s.jsonl", [_user("old fact", _iso(now - 30 * 86400))])
+            _, out = _main(d, "--days", "7")
+        self.assertNotIn("##########", out)
+
+
 if __name__ == "__main__":
     unittest.main()
