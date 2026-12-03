@@ -110,7 +110,7 @@
 - Consumes: `Entry`, `collect` (its `include_tools` parameter, already in the signature).
 - Produces:
   - CLI: `--include-tools` (store_true, default off); `--max-total-chars N` (int, default `200000`, `< 0` → exit 2 with `ERROR: --max-total-chars must be >= 0`).
-  - `select_within_budget(entries: list[Entry], budget: int) -> tuple[list[Entry], int]` — walks from the end (newest file last, since files are ordered by mtime ascending), keeps entries while the running total of `len(text)` stays ≤ `budget`, returns kept entries in original order plus the count omitted.
+  - `select_within_budget(entries: list[Entry], budget: int) -> tuple[list[Entry], int]` — ranks entries by message time (file mtime for records without a timestamp), keeps the newest while the running total of `len(text)` stays ≤ `budget`, returns kept entries in original order plus the count omitted. (Corrected after final review: the first version ranked by file order.)
   - When entries are omitted, the line `(budget reached: N older message(s) omitted)` is printed right after the header.
 
 - [ ] **Step 1: Write the failing tests** (class `TestBudget`)

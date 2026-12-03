@@ -232,6 +232,11 @@ class Entry(NamedTuple):
     epoch: float | None
     role: str  # USER | ASSISTANT | TOOL
     text: str
+    fallback_time: float = 0.0  # file mtime: ranks records that carry no timestamp
+
+    @property
+    def rank_time(self) -> float:
+        return self.epoch if self.epoch is not None else self.fallback_time
 
 
 def parse_ts(value: object) -> float | None:
@@ -276,11 +281,15 @@ def collect(path: Path, cutoff: float, max_chars: int, include_tools: bool) -> l
     """Messages in one transcript newer than `cutoff`. A record without a parsable
     timestamp is kept (the file itself is already inside the window)."""
     entries: list[Entry] = []
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
 
     def add(epoch: float | None, role: str, raw: str) -> None:
         text = clean(raw, max_chars)
         if text:
-            entries.append(Entry(path.name, epoch, role, text))
+            entries.append(Entry(path.name, epoch, role, text, mtime))
 
     try:
         fh = path.open(encoding="utf-8", errors="replace")
@@ -317,14 +326,19 @@ def collect(path: Path, cutoff: float, max_chars: int, include_tools: bool) -> l
 
 
 def select_within_budget(entries: list[Entry], budget: int) -> tuple[list[Entry], int]:
-    """Keep the newest entries whose texts fit in `budget` chars, in their original
-    (chronological) order. Returns (kept, number omitted)."""
+    """Keep the newest messages (by message time, not file mtime) whose texts fit in
+    `budget` chars, and return them in their original order plus the number omitted.
+    Selection stops at the first message that does not fit, so the kept set is always
+    "everything newer than X"."""
+    newest_first = sorted(range(len(entries)), key=lambda i: (entries[i].rank_time, i), reverse=True)
+    kept: set[int] = set()
     total = 0
-    start = len(entries)
-    while start > 0 and total + len(entries[start - 1].text) <= budget:
-        start -= 1
-        total += len(entries[start].text)
-    return entries[start:], start
+    for i in newest_first:
+        if total + len(entries[i].text) > budget:
+            break
+        kept.add(i)
+        total += len(entries[i].text)
+    return [e for i, e in enumerate(entries) if i in kept], len(entries) - len(kept)
 
 
 def iter_recent(base: Path, cutoff: float) -> Iterable[Path]:
@@ -376,7 +390,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     entries: list[Entry] = []
-    for path in files:  # oldest file first, so the newest messages sit at the end
+    for path in files:
         entries.extend(collect(path, cutoff, args.max_chars, args.include_tools))
     kept, omitted = select_within_budget(entries, args.max_total_chars)
     if omitted:
