@@ -386,8 +386,8 @@ def main(argv: list[str] | None = None) -> int:
     run_started = int(time.time())
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("transcripts_dir")
-    ap.add_argument("--days", type=int, default=7, help="recency window in days (>= 0)")
-    ap.add_argument("--since-epoch", type=float, default=None, help="mtime >= this epoch (overrides --days)")
+    ap.add_argument("--days", type=int, default=7, help="only messages from the last N days (>= 0)")
+    ap.add_argument("--since-epoch", type=float, default=None, help="only messages at or after this epoch (overrides --days)")
     ap.add_argument("--max-chars", type=int, default=2000, help="truncate each message to N chars")
     ap.add_argument("--max-total-chars", type=int, default=200_000,
                     help="cap on total message text; the newest messages are kept (>= 0)")

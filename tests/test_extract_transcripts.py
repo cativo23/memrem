@@ -352,6 +352,16 @@ class TestWindow(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("window_start=1970-01-01T00:00:00Z", out)
 
+    def test_help_describes_message_window(self):
+        import io
+        import contextlib
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit):
+            ext.main(["--help"])
+        self.assertNotIn("mtime >=", buf.getvalue())
+        self.assertIn("messages at or after this epoch", buf.getvalue())
+
     def test_old_record_in_recent_file_is_excluded(self):
         now = time.time()
         with tempfile.TemporaryDirectory() as d:
